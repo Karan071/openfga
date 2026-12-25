@@ -8,32 +8,49 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 )
 
-var (
-	defaultNoopTracerProvider trace.TracerProvider = noopTracerProvider{}
-	defaultNoopTracer         trace.Tracer         = noopTracer{}
-	disabledSpan              trace.Span           = noop.Span{}
-)
-
-type noopTracerProvider struct {
+type passthroughNoopTracerProvider struct {
 	embedded.TracerProvider
 }
 
-type noopTracer struct {
+type passthroughNoopTracer struct {
 	embedded.Tracer
 }
 
-// NewNoopTracerProvider returns a trace.TracerProvider whose Tracer.Start
-// returns the input context unchanged alongside a non-recording no-op span,
-// avoiding trace.SpanFromContext walks and trace.ContextWithSpan allocations
-// when tracing is disabled.
+var (
+	_ trace.TracerProvider = passthroughNoopTracerProvider{}
+	_ trace.Tracer         = passthroughNoopTracer{}
+)
+
+var (
+	passthroughProvider trace.TracerProvider = passthroughNoopTracerProvider{}
+	passthroughTracer   trace.Tracer         = passthroughNoopTracer{}
+	recordingFallback   trace.Tracer         = noop.NewTracerProvider().Tracer("")
+)
+
+// NewNoopTracerProvider returns a no-op provider that avoids wrapping contexts
+// unless it needs to isolate a recording parent span from OpenFGA span updates.
 func NewNoopTracerProvider() trace.TracerProvider {
-	return defaultNoopTracerProvider
+	return passthroughProvider
 }
 
-func (noopTracerProvider) Tracer(_ string, _ ...trace.TracerOption) trace.Tracer {
-	return defaultNoopTracer
+func (passthroughNoopTracerProvider) Tracer(string, ...trace.TracerOption) trace.Tracer {
+	return passthroughTracer
 }
 
-func (noopTracer) Start(ctx context.Context, _ string, _ ...trace.SpanStartOption) (context.Context, trace.Span) {
-	return ctx, disabledSpan
+func (passthroughNoopTracer) Start(
+	ctx context.Context,
+	name string,
+	opts ...trace.SpanStartOption,
+) (context.Context, trace.Span) {
+	parent := trace.SpanFromContext(ctx)
+	if parent.IsRecording() {
+		return recordingFallback.Start(ctx, name, opts...)
+	}
+
+	parentSpanContext := parent.SpanContext()
+	if !parentSpanContext.Equal(trace.SpanContext{}) {
+		return ctx, parent
+	}
+
+	return ctx, noop.Span{}
 }
